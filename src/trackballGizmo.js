@@ -24,9 +24,8 @@ const overlayMaterialSettings = {
 
 /**
  * Graphics shown while the camera is rotated about a picked pivot. It draws
- * a dot at the pivot, a screen aligned ring at the trackball radius marking
- * where dragging turns into roll, and three great circles fixed to the
- * world axes which turn with the model as the camera rotates.
+ * a dot at the pivot and three great circles fixed to the world axes which
+ * turn with the model as the camera rotates.
  *
  * It lives in its own scene and is drawn after the main scene with a camera
  * whose clipping planes enclose the gizmo, so it is never clipped or hidden
@@ -60,8 +59,6 @@ const TrackballGizmo = function () {
   const ringZ = createLoop(0x1f77b4, 0.8);
   group.add(ringX, ringY, ringZ);
 
-  const outerRing = createLoop(0x555555, 0.9);
-  billboard.add(outerRing);
   const dotMaterial = new THREE.MeshBasicMaterial({
     color: 0xff7f0e,
     side: THREE.DoubleSide,
@@ -77,11 +74,11 @@ const TrackballGizmo = function () {
   scene.add(group);
 
   /**
-   * Place the gizmo at the pivot with the trackball radius given in pixels.
+   * Place the gizmo at the pivot with its radius given in pixels.
    *
    * @param {THREE.PerspectiveCamera} camera - Camera viewing the scene.
    * @param {THREE.Vector3} pivot - Centre of the rotation.
-   * @param {Number} radiusPixels - Trackball radius in pixels.
+   * @param {Number} radiusPixels - Radius of the great circles in pixels.
    * @param {Number} viewportHeight - Height of the viewport in pixels.
    */
   this.update = (camera, pivot, radiusPixels, viewportHeight) => {
@@ -98,8 +95,7 @@ const TrackballGizmo = function () {
     worldRadius = radiusPixels * worldPerPixel;
     group.scale.setScalar(worldRadius);
     dot.scale.setScalar(DOT_PIXELS / radiusPixels);
-    //Parallel to the screen so the ring is an exact circle of the trackball
-    //radius around the pivot, the group itself is never rotated.
+    //The dot faces the screen, the group itself is never rotated.
     camera.getWorldQuaternion(billboard.quaternion);
     group.updateMatrixWorld(true);
   };
@@ -113,8 +109,7 @@ const TrackballGizmo = function () {
   this.render = (renderer, camera) => {
     if (!this.visible || !(worldRadius > 0)) return;
     overlayCamera.copy(camera);
-    //Enclose the gizmo sphere, the ring facing the camera is slightly
-    //further out than the sphere radius.
+    //Enclose the great circles
     const extent = worldRadius * 1.1;
     overlayCamera.near = Math.max(pivotDepth - extent, pivotDepth * 1e-3);
     overlayCamera.far = pivotDepth + extent;

@@ -303,13 +303,15 @@ it('shows the trackball gizmo at the pivot while rotating about it', () => {
     expect(controls.update(0)).toBe(true);
     const drawn = renderOverlay(controls);
     expect(drawn).toBeDefined();
-    // The camera facing ring is drawn at the trackball radius around the pivot
-    let outerRing = undefined;
+    // The great circles are centred on the pivot, measure them across the screen
+    let ring = undefined;
     drawn.scene.traverse((object) => {
-      if (object.isLine && object.material.color.getHex() === 0x555555) outerRing = object;
+      if (object.isLine) ring = object;
     });
+    const ringRadius = new THREE.Vector3().setFromMatrixScale(ring.matrixWorld).x;
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
     const pivotOnScreen = toScreen(camera, facePoint);
-    const edge = new THREE.Vector3(1, 0, 0).applyMatrix4(outerRing.matrixWorld);
+    const edge = facePoint.clone().addScaledVector(right, ringRadius);
     const radiusPixels = toScreen(camera, edge).distanceTo(pivotOnScreen);
     // The 200 pixel trackball radius scaled by trackballGizmoScale
     const expected = 200 * controls.trackballGizmoScale;
