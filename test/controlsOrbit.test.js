@@ -283,11 +283,18 @@ it('uses the pivot as the trackball centre and line of sight', () => {
   });
 });
 
-// Render the overlay into a fake renderer and return the drawn scene.
+// Render the overlay into a fake renderer. The great circles are drawn
+// first with their own camera, then the pivot sphere with the scene camera.
 const renderOverlay = (controls) => {
-  let drawn = undefined;
-  controls.renderOverlay({ render: (scene, camera) => (drawn = { scene, camera }) });
-  return drawn;
+  const calls = [];
+  controls.renderOverlay({ render: (scene, camera) => calls.push({ scene, camera }) });
+  if (calls.length === 0) return undefined;
+  return {
+    scene: calls[0].scene,
+    camera: calls[0].camera,
+    pivotScene: calls[1].scene,
+    pivotCamera: calls[1].camera,
+  };
 };
 
 it('shows the trackball gizmo at the pivot while rotating about it', () => {
@@ -320,6 +327,21 @@ it('shows the trackball gizmo at the pivot while rotating about it', () => {
     // The overlay camera encloses the gizmo
     expect(drawn.camera.near).toBeGreaterThan(0);
     expect(drawn.camera.far).toBeGreaterThan(drawn.camera.near);
+    // The pivot sphere is drawn with the scene camera and depth tested, at
+    // a radius of 4 pixels
+    expect(drawn.pivotCamera).toBe(camera);
+    const sphere = drawn.pivotScene.getObjectByName('pivotSphere');
+    expect(sphere.material.depthTest).toBe(true);
+    const sphereRadius = new THREE.Vector3().setFromMatrixScale(sphere.matrixWorld).x;
+    const sphereEdge = sphere.position.clone().addScaledVector(right, sphereRadius);
+    expect(toScreen(camera, sphereEdge).distanceTo(pivotOnScreen)).toBeCloseTo(4, 3);
+    // It is pulled towards the camera by 1.5 radii, still centred on the
+    // pivot on screen, so a pivot on a surface is not half buried in it
+    expect(toScreen(camera, sphere.position).distanceTo(pivotOnScreen)).toBeLessThan(1e-6);
+    const pulled =
+      camera.position.distanceTo(facePoint) - camera.position.distanceTo(sphere.position);
+    expect(pulled / sphereRadius).toBeGreaterThan(1.5);
+    expect(pulled / sphereRadius).toBeLessThan(1.6);
 
     // Releasing the mouse keeps it, an idle frame needs no render
     domElement.dispatchEvent(
@@ -334,14 +356,9 @@ it('shows the trackball gizmo at the pivot while rotating about it', () => {
   });
 });
 
-// World position of the gizmo centre, where its pivot dot is drawn.
-const gizmoCentre = (drawn) => {
-  let dot = undefined;
-  drawn.scene.traverse((object) => {
-    if (object.isMesh) dot = object;
-  });
-  return dot.getWorldPosition(new THREE.Vector3());
-};
+// World position of the gizmo centre, where its great circles are centred.
+const gizmoCentre = (drawn) =>
+  drawn.scene.getObjectByName('greatCircles').getWorldPosition(new THREE.Vector3());
 
 it('shows the trackball gizmo on the camera target only while rotating on empty space', () => {
   withCanvasRect(() => {
