@@ -116,6 +116,24 @@ const drag = (controls, domElement, from, to) => {
   domElement.dispatchEvent(new MouseEvent('mouseup', { clientX: to[0], clientY: to[1] }));
 };
 
+const click = (controls, domElement, at) => {
+  domElement.dispatchEvent(
+    new MouseEvent('mousedown', { button: 0, clientX: at[0], clientY: at[1] }),
+  );
+  controls.update(0);
+  domElement.dispatchEvent(new MouseEvent('mouseup', { clientX: at[0], clientY: at[1] }));
+};
+
+// happy-dom has no usable TouchEvent, attach the touch lists to a plain event.
+const touch = (domElement, type, touches, changedTouches = touches) => {
+  const toList = (points) =>
+    points.map((point, i) => ({ identifier: i, clientX: point[0], clientY: point[1] }));
+  const event = new Event(type);
+  Object.defineProperty(event, 'touches', { value: toList(touches) });
+  Object.defineProperty(event, 'changedTouches', { value: toList(changedTouches) });
+  domElement.dispatchEvent(event);
+};
+
 it('rolls about the view axis when dragging along the trackball edge', () => {
   withCanvasRect(() => {
     const { camera, controls, domElement } = setup();
@@ -131,7 +149,7 @@ it('does not roll when dragging through the trackball centre', () => {
   withCanvasRect(() => {
     const { camera, controls, domElement } = setup();
     // Vertical drag through the centre is a pure pitch
-    drag(controls, domElement, [199.5, 210], [199.5, 190]);
+    drag(controls, domElement, [200, 210], [200, 190]);
     expect(Math.abs(camera.up.x)).toBeLessThan(1e-10);
     expect(Math.abs(camera.position.y)).toBeGreaterThan(1);
   });
@@ -301,25 +319,29 @@ it('shows the trackball gizmo at the pivot while rotating about it', () => {
     expect(drawn.camera.near).toBeGreaterThan(0);
     expect(drawn.camera.far).toBeGreaterThan(drawn.camera.near);
 
-    // Releasing the mouse hides it and asks for a render
+    // Releasing the mouse keeps it, an idle frame needs no render
     domElement.dispatchEvent(
       new MouseEvent('mouseup', { clientX: start.x + 10, clientY: start.y }),
     );
+    expect(controls.update(0)).toBe(false);
+    expect(renderOverlay(controls)).toBeDefined();
+    // A click releases it and asks for a render
+    click(controls, domElement, [50, 200]);
     expect(controls.update(0)).toBe(true);
     expect(renderOverlay(controls)).toBeUndefined();
   });
 });
 
-// Screen position of the gizmo centre, where its pivot dot is drawn.
-const gizmoCentreOnScreen = (drawn, camera) => {
+// World position of the gizmo centre, where its pivot dot is drawn.
+const gizmoCentre = (drawn) => {
   let dot = undefined;
   drawn.scene.traverse((object) => {
     if (object.isMesh) dot = object;
   });
-  return toScreen(camera, dot.getWorldPosition(new THREE.Vector3()));
+  return dot.getWorldPosition(new THREE.Vector3());
 };
 
-it('shows the trackball gizmo on the camera target when rotating on empty space', () => {
+it('shows the trackball gizmo on the camera target only while rotating on empty space', () => {
   withCanvasRect(() => {
     const { camera, controls, domElement } = setupWithMesh(true);
     domElement.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 50, clientY: 200 }));
@@ -327,12 +349,74 @@ it('shows the trackball gizmo on the camera target when rotating on empty space'
     controls.update(0);
     const drawn = renderOverlay(controls);
     expect(drawn).toBeDefined();
-    const centre = gizmoCentreOnScreen(drawn, camera);
-    expect(centre.distanceTo(toScreen(camera, camera.target))).toBeLessThan(1e-3);
+    expect(gizmoCentre(drawn).distanceTo(camera.target)).toBeLessThan(1e-9);
+    // The target is not held, releasing the mouse hides it
+    domElement.dispatchEvent(new MouseEvent('mouseup', { clientX: 90, clientY: 200 }));
+    expect(controls.update(0)).toBe(true);
+    expect(renderOverlay(controls)).toBeUndefined();
   });
 });
 
-it('shows the trackball gizmo on the camera target while panning', () => {
+it('rotates about the held pivot when a later drag starts on empty space', () => {
+  withCanvasRect(() => {
+    const { camera, controls, domElement } = setupWithMesh(true);
+    const start = toScreen(camera, facePoint);
+    drag(controls, domElement, [start.x, start.y], [start.x + 10, start.y]);
+    controls.update(0);
+    const held = toScreen(camera, facePoint);
+    drag(controls, domElement, [50, 200], [90, 230]);
+    controls.update(0);
+    // The held point stays fixed on screen, the target swings around it
+    expect(toScreen(camera, facePoint).distanceTo(held)).toBeLessThan(1e-3);
+    expect(camera.position.distanceTo(new THREE.Vector3(0, 0, 50))).toBeGreaterThan(1);
+  });
+});
+
+it('keeps the held pivot on the model while panning', () => {
+  withCanvasRect(() => {
+    const { camera, controls, domElement } = setupWithMesh(true);
+    const start = toScreen(camera, facePoint);
+    drag(controls, domElement, [start.x, start.y], [start.x + 10, start.y]);
+    controls.update(0);
+    // Pan with shift and the left button
+    domElement.dispatchEvent(
+      new MouseEvent('mousedown', { button: 0, shiftKey: true, clientX: 200, clientY: 200 }),
+    );
+    domElement.dispatchEvent(new MouseEvent('mousemove', { clientX: 240, clientY: 200 }));
+    controls.update(0);
+    domElement.dispatchEvent(new MouseEvent('mouseup', { clientX: 240, clientY: 200 }));
+    controls.update(0);
+    // The gizmo moved on screen with the model and stayed on the picked point
+    const drawn = renderOverlay(controls);
+    expect(gizmoCentre(drawn).distanceTo(facePoint)).toBeLessThan(1e-9);
+    // And it is still the centre of rotation
+    const held = toScreen(camera, facePoint);
+    drag(controls, domElement, [50, 200], [90, 200]);
+    controls.update(0);
+    expect(toScreen(camera, facePoint).distanceTo(held)).toBeLessThan(1e-3);
+  });
+});
+
+it('shows the gizmo on the target after a wheel zoom without holding a pivot', async () => {
+  let controls = undefined;
+  let camera = undefined;
+  withCanvasRect(() => {
+    const setupResult = setupWithMesh(true);
+    controls = setupResult.controls;
+    camera = setupResult.camera;
+    controls.trackballGizmoLinger = 40;
+    setupResult.domElement.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
+    expect(controls.update(0)).toBe(true);
+  });
+  const drawn = renderOverlay(controls);
+  expect(gizmoCentre(drawn).distanceTo(camera.target)).toBeLessThan(1e-9);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  // Not held, it goes once the time has passed and asks for a render
+  expect(controls.update(0)).toBe(true);
+  expect(renderOverlay(controls)).toBeUndefined();
+});
+
+it('shows the gizmo on the target only while panning without a held pivot', () => {
   withCanvasRect(() => {
     const { camera, controls, domElement } = setupWithMesh(true);
     domElement.dispatchEvent(
@@ -340,35 +424,105 @@ it('shows the trackball gizmo on the camera target while panning', () => {
     );
     domElement.dispatchEvent(new MouseEvent('mousemove', { clientX: 240, clientY: 200 }));
     controls.update(0);
-    // The target has moved with the pan and the gizmo follows it
+    // It follows the target as it pans
     expect(camera.target.length()).toBeGreaterThan(1e-3);
-    const drawn = renderOverlay(controls);
-    expect(drawn).toBeDefined();
-    const centre = gizmoCentreOnScreen(drawn, camera);
-    expect(centre.distanceTo(toScreen(camera, camera.target))).toBeLessThan(1e-3);
+    expect(gizmoCentre(renderOverlay(controls)).distanceTo(camera.target)).toBeLessThan(1e-9);
     domElement.dispatchEvent(new MouseEvent('mouseup', { clientX: 240, clientY: 200 }));
-    controls.update(0);
+    expect(controls.update(0)).toBe(true);
     expect(renderOverlay(controls)).toBeUndefined();
   });
 });
 
-it('keeps the trackball gizmo visible briefly after a wheel zoom', async () => {
-  let controls = undefined;
+// Another point on the front face of the cube
+const facePoint2 = new THREE.Vector3(10, 1.5, 2);
+
+it('picks a new pivot when a rotation starts on the model', () => {
   withCanvasRect(() => {
-    const setupResult = setupWithMesh(true);
-    controls = setupResult.controls;
-    controls.trackballGizmoLinger = 40;
-    setupResult.domElement.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
-    expect(controls.update(0)).toBe(true);
+    const { camera, controls, domElement } = setupWithMesh(true);
+    const start = toScreen(camera, facePoint);
+    drag(controls, domElement, [start.x, start.y], [start.x + 10, start.y]);
+    controls.update(0);
+    // Start the next rotation on a different point of the model
+    const start2 = toScreen(camera, facePoint2);
+    drag(controls, domElement, [start2.x, start2.y], [start2.x + 30, start2.y + 10]);
+    controls.update(0);
+    expect(toScreen(camera, facePoint2).distanceTo(start2)).toBeLessThan(1e-3);
+    // It is now the held pivot
+    expect(gizmoCentre(renderOverlay(controls)).distanceTo(facePoint2)).toBeLessThan(1e-6);
   });
-  expect(renderOverlay(controls)).toBeDefined();
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  // Hiding it once the time has passed asks for a render
-  expect(controls.update(0)).toBe(true);
-  expect(renderOverlay(controls)).toBeUndefined();
 });
 
-it('does not show the trackball gizmo when disabled', () => {
+it('keeps the held pivot after a small press on another part of the model', () => {
+  withCanvasRect(() => {
+    const { camera, controls, domElement } = setupWithMesh(true);
+    const start = toScreen(camera, facePoint);
+    drag(controls, domElement, [start.x, start.y], [start.x + 10, start.y]);
+    controls.update(0);
+    // Press on another point with a little jitter, neither a click nor a drag
+    const start2 = toScreen(camera, facePoint2);
+    drag(controls, domElement, [start2.x, start2.y], [start2.x + 2, start2.y]);
+    controls.update(0);
+    expect(gizmoCentre(renderOverlay(controls)).distanceTo(facePoint)).toBeLessThan(1e-9);
+  });
+});
+
+it('releases the held pivot on a tap', () => {
+  withCanvasRect(() => {
+    const { camera, controls, domElement } = setupWithMesh(true);
+    const start = toScreen(camera, facePoint);
+    touch(domElement, 'touchstart', [[start.x, start.y]]);
+    touch(domElement, 'touchmove', [[start.x + 20, start.y]]);
+    controls.update(0);
+    touch(domElement, 'touchend', [], [[start.x + 20, start.y]]);
+    controls.update(0);
+    expect(renderOverlay(controls)).toBeDefined();
+    touch(domElement, 'touchstart', [[50, 200]]);
+    controls.update(0);
+    touch(domElement, 'touchend', [], [[50, 200]]);
+    expect(controls.update(0)).toBe(true);
+    expect(renderOverlay(controls)).toBeUndefined();
+  });
+});
+
+it('releases the held pivot on programmatic viewport changes', () => {
+  withCanvasRect(() => {
+    const { camera, controls, domElement } = setupWithMesh(true);
+    const start = toScreen(camera, facePoint);
+    drag(controls, domElement, [start.x, start.y], [start.x + 10, start.y]);
+    controls.update(0);
+    expect(renderOverlay(controls)).toBeDefined();
+    controls.setCurrentCameraSettings({
+      eyePosition: [0, 0, 50],
+      targetPosition: [0, 0, 0],
+      upVector: [0, 1, 0],
+    });
+    expect(controls.update(0)).toBe(true);
+    expect(renderOverlay(controls)).toBeUndefined();
+    // Rotation is about the target again
+    drag(controls, domElement, [50, 200], [90, 200]);
+    expect(camera.target.length()).toBeLessThan(1e-9);
+  });
+});
+
+it('releases a held pivot that ends up behind the camera', () => {
+  withCanvasRect(() => {
+    const { camera, controls, domElement } = setupWithMesh(true);
+    const start = toScreen(camera, facePoint);
+    drag(controls, domElement, [start.x, start.y], [start.x + 10, start.y]);
+    controls.update(0);
+    // Zoom towards the target until past the picked point, which is nearer
+    for (let i = 0; i < 200; i++) controls.changeZoomByValue(-50);
+    controls.update(0);
+    const target = camera.target.clone();
+    drag(controls, domElement, [50, 200], [90, 200]);
+    controls.update(0);
+    // Rotated about the target, which is not held
+    expect(camera.target.distanceTo(target)).toBeLessThan(1e-9);
+    expect(renderOverlay(controls)).toBeUndefined();
+  });
+});
+
+it('does not show the trackball gizmo or hold a pivot when disabled', () => {
   withCanvasRect(() => {
     const { camera, controls, domElement } = setupWithMesh(true);
     controls.showTrackballGizmo = false;
@@ -377,6 +531,10 @@ it('does not show the trackball gizmo when disabled', () => {
     domElement.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
     controls.update(0);
     expect(controls.getTrackballGizmo()).toBeUndefined();
+    // Without a held pivot a drag on empty space rotates about the target
+    const target = camera.target.clone();
+    drag(controls, domElement, [50, 200], [90, 200]);
+    expect(camera.target.distanceTo(target)).toBeLessThan(1e-9);
   });
 });
 
@@ -413,8 +571,11 @@ it('does not show the trackball gizmo for clicks or small jitter', () => {
     );
     controls.update(0);
 
-    // The next click starts from no movement again
+    // The next click keeps it until the button is released, then releases it
     domElement.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 50, clientY: 200 }));
+    controls.update(0);
+    expect(renderOverlay(controls)).toBeDefined();
+    domElement.dispatchEvent(new MouseEvent('mouseup', { clientX: 50, clientY: 200 }));
     controls.update(0);
     expect(renderOverlay(controls)).toBeUndefined();
   });
