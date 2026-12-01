@@ -167,37 +167,50 @@ const CameraControls = function (object, domElement, renderer, scene) {
   const _quat = new THREE.Quaternion();
   const _ndc = new THREE.Vector2();
   let pivotRaycaster = undefined;
+  const _pivotScreen = new THREE.Vector3();
+  //True while rotation is about _pivot instead of the camera target
   let pivotActive = false;
-  let pivotScreenX = 0;
-  let pivotScreenY = 0;
+  //Point picked for a past rotation held as the pivot of later ones, until a click
+  const _heldPivot = new THREE.Vector3();
+  let pivotHeld = false;
+  //Where the gizmo was last placed
+  const _gizmoCentre = new THREE.Vector3();
   /**
    * When true, a rotation started on the model orbits around the picked
-   * point instead of the camera target. Defaults to false.
+   * point instead of the camera target. Defaults to true.
    */
   this.pivotOnPick = true;
   /**
-   * Show trackball graphics while rotating about a picked pivot.
+   * Show the trackball gizmo while the user rotates, pans or zooms.
+   * A point picked on the model by a rotation stays as the held pivot, with
+   * the gizmo on it: later rotations started on empty space use it, one
+   * started on the model picks a new one. A single click to select or
+   * unselect releases it, see {@link clearPivot}. Without a held pivot the
+   * gizmo is on the camera target only while the user rotates, pans or
+   * zooms, the target is never held. When false, no pivot is held and each
+   * rotation picks its own.
    */
   this.showTrackballGizmo = true;
   /**
    * Size of the trackball gizmo relative to the trackball radius used for
    * rotation. It only changes the graphics, not how the rotation behaves.
    */
-  this.trackballGizmoScale = 0.3;
-  /**
-   * Time in milliseconds the trackball gizmo stays visible after a mouse
-   * wheel zoom, wheel events are too short to show it otherwise.
-   */
-  this.trackballGizmoLinger = 600;
+  this.trackballGizmoScale = 0.2;
   /**
    * Pixels the pointer must travel before a drag counts as rotating,
    * panning or zooming and shows the trackball gizmo, so clicks and
    * selections do not flash it.
    */
   this.trackballGizmoDragThreshold = 3;
+  /**
+   * Time in milliseconds the trackball gizmo stays visible after a mouse
+   * wheel zoom when no pivot is held, a wheel event is too short to show it
+   * otherwise.
+   */
+  this.trackballGizmoLinger = 600;
+  let lastWheelTime = -Infinity;
   //Movement accumulated by the current gesture in pixels
   let gestureMovement = 0;
-  let lastWheelTime = -Infinity;
   let trackballGizmo = undefined;
   let hasUpdated = false;
   let ndcControl = undefined;
@@ -483,7 +496,7 @@ const CameraControls = function (object, domElement, renderer, scene) {
       this.pointer_y_start = this.pointer_y;
       this.previous_pointer_x = this.pointer_x;
       this.previous_pointer_y = this.pointer_y;
-      if (this._state === STATE.ROTATE) setPivotFromPointer(event.clientX, event.clientY);
+      startGesturePivot(event.clientX, event.clientY, this._state === STATE.ROTATE);
     } else {
       currentMode = MODE.MINIMAP;
       let translation = this.scene.getMinimapDiffFromNormalised(
@@ -518,13 +531,17 @@ const CameraControls = function (object, domElement, renderer, scene) {
 
   const onDocumentMouseUp = (event) => {
     this._state = STATE.NONE;
-    pivotActive = false;
-    if (currentMode == MODE.MINIMAP) currentMode = MODE.DEFAULT;
-    if (zincRayCaster !== undefined) {
-      if (
-        this.pointer_x_start == event.clientX - rect.left &amp;&amp;
-        this.pointer_y_start == event.clientY - rect.top
-      ) {
+    endGesturePivot();
+    const onMinimap = currentMode == MODE.MINIMAP;
+    if (onMinimap) currentMode = MODE.DEFAULT;
+    if (
+      rect &amp;&amp;
+      this.pointer_x_start == event.clientX - rect.left &amp;&amp;
+      this.pointer_y_start == event.clientY - rect.top
+    ) {
+      //A click selects or unselects, it also releases the held pivot
+      if (!onMinimap) this.clearPivot();
+      if (zincRayCaster !== undefined) {
         zincRayCaster.pick(this, event.clientX, event.clientY, this.renderer);
       }
     }
@@ -532,7 +549,7 @@ const CameraControls = function (object, domElement, renderer, scene) {
 
   const onDocumentMouseLeave = (event) => {
     this._state = STATE.NONE;
-    pivotActive = false;
+    endGesturePivot();
   };
 
   const isVisibleInScene = (object) => {
@@ -543,14 +560,12 @@ const CameraControls = function (object, domElement, renderer, scene) {
     return true;
   };
 
-  //Raycast at the pointer and use the closest visible hit on the model as
-  //the pivot of the coming rotation. Rotation falls back to the camera
-  //target when nothing is hit.
-  const setPivotFromPointer = (clientX, clientY) => {
-    pivotActive = false;
-    if (!this.pivotOnPick || !rect || !this.scene?.getPickableThreeJSObjects) return;
+  //Raycast at the pointer and write the closest visible hit on the model
+  //into _pivot. Return true if the model was hit.
+  const pickPivot = (clientX, clientY) => {
+    if (!this.pivotOnPick || !rect || !this.scene?.getPickableThreeJSObjects) return false;
     const objects = this.scene.getPickableThreeJSObjects();
-    if (!objects || objects.length === 0) return;
+    if (!objects || objects.length === 0) return false;
     if (!pivotRaycaster) pivotRaycaster = new THREE.Raycaster();
     //Line threshold is a world distance.
     pivotRaycaster.params.Line.threshold = sceneSphere.radius > 0 ? sceneSphere.radius * 2e-3 : 0.1;
@@ -566,13 +581,67 @@ const CameraControls = function (object, domElement, renderer, scene) {
       if (userData &amp;&amp; (userData.isMarkerCluster || userData.isMarker)) continue;
       if (!isVisibleInScene(hit.object)) continue;
       _pivot.copy(hit.point);
-      //The hit lies on the ray through the pointer and rotating about it
-      //keeps it fixed on screen, so the pointer is the trackball centre.
-      pivotScreenX = clientX - rect.left;
-      pivotScreenY = clientY - rect.top;
-      pivotActive = true;
-      return;
+      return true;
     }
+    return false;
+  };
+
+  const isHeldPivotInFront = () => {
+    _viewDir.copy(this.cameraObject.target).sub(this.cameraObject.position).normalize();
+    return (
+      _pivotScreen.copy(_heldPivot).sub(this.cameraObject.position).dot(_viewDir) >
+      this.cameraObject.near
+    );
+  };
+
+  //Rotate about the held pivot if there is one, otherwise the camera target.
+  const useHeldPivot = () => {
+    pivotActive = pivotHeld;
+    if (pivotHeld) _pivot.copy(_heldPivot);
+  };
+
+  //Called when a mouse or touch gesture starts. A rotation started on the
+  //model pivots on the picked point, otherwise on the held pivot, which is
+  //dropped if it has ended up behind the camera.
+  const startGesturePivot = (clientX, clientY, canPick) => {
+    if (pivotHeld &amp;&amp; !isHeldPivotInFront()) this.clearPivot();
+    if (canPick &amp;&amp; pickPivot(clientX, clientY)) pivotActive = true;
+    else useHeldPivot();
+  };
+
+  //A picked point only replaces the held pivot once its drag gets going.
+  const endGesturePivot = () => {
+    useHeldPivot();
+  };
+
+  //Accumulate the movement of the current gesture in pixels. Once it passes
+  //the threshold the user is rotating, panning or zooming. A rotation about
+  //a picked point then holds it as the pivot, a rotation about the camera
+  //target does not. Panning and zooming leave the held pivot as it is.
+  const addGestureMovement = (pixels, rotating) => {
+    gestureMovement += pixels;
+    if (
+      rotating &amp;&amp;
+      pivotActive &amp;&amp;
+      gestureMovement > this.trackballGizmoDragThreshold &amp;&amp;
+      this.showTrackballGizmo &amp;&amp;
+      currentMode === MODE.DEFAULT
+    ) {
+      _heldPivot.copy(_pivot);
+      pivotHeld = true;
+    }
+  };
+
+  /**
+   * Release the held pivot and hide the trackball gizmo. Rotation returns to
+   * the camera target, or to the point picked when a drag starts on the
+   * model and {@link pivotOnPick} is enabled. This happens on a single click
+   * and on programmatic viewport changes.
+   */
+  this.clearPivot = () => {
+    if (pivotHeld || pivotActive) hasUpdated = true;
+    pivotHeld = false;
+    pivotActive = false;
   };
 
   /**
@@ -598,7 +667,7 @@ const CameraControls = function (object, domElement, renderer, scene) {
     updateRect(false);
     gestureMovement = 0;
     const len = event.touches.length;
-    pivotActive = false;
+    if (len > 0) startGesturePivot(event.touches[0].clientX, event.touches[0].clientY, len == 1);
     if (len == 1) {
       this._state = STATE.TOUCH_ROTATE;
       this.pointer_x = event.touches[0].clientX - rect?.left;
@@ -607,7 +676,6 @@ const CameraControls = function (object, domElement, renderer, scene) {
       this.pointer_y_start = this.pointer_y;
       this.previous_pointer_x = this.pointer_x;
       this.previous_pointer_y = this.pointer_y;
-      setPivotFromPointer(event.touches[0].clientX, event.touches[0].clientY);
     } else if (len == 2) {
       this._state = STATE.TOUCH_ZOOM;
       const dx = event.touches[0].clientX - event.touches[1].clientX;
@@ -654,7 +722,7 @@ const CameraControls = function (object, domElement, renderer, scene) {
     this.touchZoomDistanceStart = this.touchZoomDistanceEnd = 0;
     this.targetTouchId = -1;
     this._state = STATE.NONE;
-    pivotActive = false;
+    endGesturePivot();
     //A single finger tap, the lifted touch is in changedTouches
     if (
       previousState === STATE.TOUCH_ROTATE &amp;&amp;
@@ -663,12 +731,14 @@ const CameraControls = function (object, domElement, renderer, scene) {
       event.changedTouches.length === 1 &amp;&amp;
       rect
     ) {
-      if (zincRayCaster !== undefined) {
-        const touch = event.changedTouches[0];
-        if (
-          this.pointer_x_start == touch.clientX - rect.left &amp;&amp;
-          this.pointer_y_start == touch.clientY - rect.top
-        ) {
+      const touch = event.changedTouches[0];
+      if (
+        this.pointer_x_start == touch.clientX - rect.left &amp;&amp;
+        this.pointer_y_start == touch.clientY - rect.top
+      ) {
+        //A tap selects or unselects, it also releases the held pivot
+        this.clearPivot();
+        if (zincRayCaster !== undefined) {
           zincRayCaster.pick(this, touch.clientX, touch.clientY, this.renderer);
         }
       }
@@ -768,9 +838,12 @@ const CameraControls = function (object, domElement, renderer, scene) {
   };
 
   const translate = () => {
-    gestureMovement += Math.hypot(
-      this.pointer_x - this.previous_pointer_x,
-      this.pointer_y - this.previous_pointer_y,
+    addGestureMovement(
+      Math.hypot(
+        this.pointer_x - this.previous_pointer_x,
+        this.pointer_y - this.previous_pointer_y,
+      ),
+      false,
     );
     if (typeof this.cameraObject !== 'undefined' &amp;&amp; rect) {
       const height = rect.height;
@@ -901,7 +974,7 @@ const CameraControls = function (object, domElement, renderer, scene) {
         if (rotateMode === ROTATE_DIRECTION.FREE || rotateMode === ROTATE_DIRECTION.VERTICAL)
           delta_y = this.previous_pointer_y - this.pointer_y;
         const tangent_dist = Math.sqrt(delta_x * delta_x + delta_y * delta_y);
-        gestureMovement += tangent_dist;
+        addGestureMovement(tangent_dist, true);
         if (tangent_dist > 0) {
           const dx = (-delta_y * 1.0) / tangent_dist;
           const dy = (delta_x * 1.0) / tangent_dist;
@@ -913,8 +986,14 @@ const CameraControls = function (object, domElement, renderer, scene) {
           if (rotateMode === ROTATE_DIRECTION.FREE &amp;&amp; this._state !== STATE.KEYBOARD_ROTATE) {
             //The trackball is centred on the pivot when there is one,
             //otherwise on the centre of the viewport.
-            const centreX = pivotActive ? pivotScreenX : 0.5 * (width - 1);
-            const centreY = pivotActive ? pivotScreenY : 0.5 * (height - 1);
+            let centreX = 0.5 * width;
+            let centreY = 0.5 * height;
+            if (pivotActive) {
+              this.cameraObject.updateMatrixWorld();
+              _pivotScreen.copy(_pivot).project(this.cameraObject);
+              centreX = ((_pivotScreen.x + 1) * width) / 2;
+              centreY = ((1 - _pivotScreen.y) * height) / 2;
+            }
             d = dx * (this.pointer_x - centreX) + dy * (centreY - this.pointer_y);
             if (d > radius) {
               d = radius;
@@ -1003,7 +1082,7 @@ const CameraControls = function (object, domElement, renderer, scene) {
 
   const flyZoom = () => {
     const delta_y = calculateZoomDelta();
-    gestureMovement += Math.abs(delta_y);
+    addGestureMovement(Math.abs(delta_y), false);
     this.changeZoomByValue(delta_y);
 
     if (this._state === STATE.ZOOM) {
@@ -1392,7 +1471,14 @@ const CameraControls = function (object, domElement, renderer, scene) {
     }
 
     if (updated || hasUpdated) updateNearAndFarPlane();
-    if (updateTrackballGizmo()) updated = true;
+    //Transitions, paths and other programmatic camera changes release it
+    if (
+      pivotHeld &amp;&amp;
+      (!this.showTrackballGizmo || (currentMode !== MODE.DEFAULT &amp;&amp; currentMode !== MODE.MINIMAP))
+    ) {
+      this.clearPivot();
+    }
+    if (updateTrackballGizmo(updated || hasUpdated)) updated = true;
 
     updated = updated || hasUpdated;
     hasUpdated = false;
@@ -1400,30 +1486,41 @@ const CameraControls = function (object, domElement, renderer, scene) {
     return updated;
   };
 
-  //Show the trackball gizmo while rotating about a picked pivot.
-  //Return true if a render is needed to show or hide it.
-  //It is centred on the picked pivot while rotating about it, otherwise on
-  //the camera target, for any user rotation, panning or zooming.
-  const updateTrackballGizmo = () => {
+  //Show the trackball gizmo on the held pivot, or on the camera target while
+  //rotating, panning or zooming without one. Return true if a render is needed to show,
+  //move or hide it, it only changes with the camera otherwise.
+  const updateTrackballGizmo = (cameraChanged) => {
+    const width = rect?.width || this.domElement?.clientWidth || 0;
+    const height = getDrawingHeight();
     //Only once the gesture has actually moved the camera, a click or a
     //selection must not flash it. Wheel events always zoom.
-    const interacting =
+    const transient =
       (this._state !== STATE.NONE &amp;&amp; gestureMovement > this.trackballGizmoDragThreshold) ||
       performance.now() - lastWheelTime &lt; this.trackballGizmoLinger;
     const show =
-      this.showTrackballGizmo &amp;&amp; currentMode === MODE.DEFAULT &amp;&amp; interacting &amp;&amp; rect?.height > 0;
+      this.showTrackballGizmo &amp;&amp;
+      (currentMode === MODE.DEFAULT || currentMode === MODE.MINIMAP) &amp;&amp;
+      (pivotHeld || transient) &amp;&amp;
+      width > 0 &amp;&amp;
+      height > 0;
     if (show) {
+      const centre = pivotHeld ? _heldPivot : this.cameraObject.target;
+      const wasVisible = trackballGizmo?.visible === true;
+      const moved = !wasVisible || !_gizmoCentre.equals(centre);
       if (!trackballGizmo) trackballGizmo = new TrackballGizmo();
-      this.cameraObject.updateMatrixWorld();
-      //Scaled from the trackball radius in tumble()
-      trackballGizmo.update(
-        this.cameraObject,
-        pivotActive ? _pivot : this.cameraObject.target,
-        0.25 * (rect.width + rect.height) * this.trackballGizmoScale,
-        rect.height,
-      );
+      if (cameraChanged || moved) {
+        this.cameraObject.updateMatrixWorld();
+        //Scaled from the trackball radius in tumble()
+        trackballGizmo.update(
+          this.cameraObject,
+          centre,
+          0.25 * (width + height) * this.trackballGizmoScale,
+          height,
+        );
+        _gizmoCentre.copy(centre);
+      }
       trackballGizmo.visible = true;
-      return true;
+      return moved;
     }
     if (trackballGizmo?.visible) {
       trackballGizmo.visible = false;
@@ -1517,6 +1614,7 @@ const CameraControls = function (object, domElement, renderer, scene) {
    */
   this.resetView = () => {
     hasUpdated = true;
+    this.clearPivot();
     const viewport = viewports[defaultViewport];
     this.cameraObject.near = viewport.nearPlane;
     this.cameraObject.far = viewport.farPlane;
@@ -1542,6 +1640,7 @@ const CameraControls = function (object, domElement, renderer, scene) {
    * @param {Viewport} newViewport - viewport settings.
    */
   this.setCurrentCameraSettings = (newViewport) => {
+    this.clearPivot();
     if (newViewport.nearPlane) this.cameraObject.near = newViewport.nearPlane;
     if (newViewport.farPlane) this.cameraObject.far = newViewport.farPlane;
     if (newViewport.eyePosition)
@@ -2500,7 +2599,7 @@ export {
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc/jsdoc">JSDoc 4.0.5</a> on Fri Nov 20 2026 16:20:35 GMT+1300 (New Zealand Daylight Time)
+    Documentation generated by <a href="https://github.com/jsdoc/jsdoc">JSDoc 4.0.5</a> on Tue Dec 01 2026 15:30:17 GMT+1300 (New Zealand Daylight Time)
 </footer>
 
 <script> prettyPrint(); </script>
