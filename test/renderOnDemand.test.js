@@ -8,13 +8,14 @@ const container = document.querySelector('#container');
 const bit = (...positions) => positions.reduce((v, p) => v | (1 << p), 0);
 
 //Same headless WebGPU setup as zinc.test.js
-function createFakeCanvasContext(deviceIn, width, height) {
+//The texture takes the size of the container whenever it is configured
+function createFakeCanvasContext(deviceIn, getSize) {
   let texture;
   return {
     configure(descriptor) {
       if (texture) texture.destroy();
       texture = deviceIn.createTexture({
-        size: [width, height],
+        size: getSize(),
         format: descriptor.format,
         usage: descriptor.usage,
       });
@@ -65,11 +66,10 @@ describe('Render on demand', () => {
     navigator.gpu = gpu;
     const adapter = await gpu.requestAdapter();
     const device = await adapter.requestDevice();
-    const context = createFakeCanvasContext(
-      device,
+    const context = createFakeCanvasContext(device, () => [
       container.clientWidth || 1,
       container.clientHeight || 1,
-    );
+    ]);
     await renderer.initialiseVisualisation({ device, context });
     scene = renderer.createScene('onDemand');
     renderer.setCurrentScene(scene);
@@ -110,8 +110,26 @@ describe('Render on demand', () => {
   });
 
   it('draws once after a resize', () => {
-    renderer.onWindowResize();
-    expect(framesDrawn()).toBe(1);
+    const size = (width, height) => {
+      Object.defineProperty(container, 'clientWidth', { configurable: true, value: width });
+      Object.defineProperty(container, 'clientHeight', { configurable: true, value: height });
+    };
+    try {
+      size(320, 240);
+      renderer.onWindowResize();
+      expect(framesDrawn()).toBe(1);
+      //A repeated call with the same size does nothing
+      renderer.onWindowResize();
+      expect(framesDrawn()).toBe(0);
+      //Unless it is forced
+      renderer.onWindowResize(true);
+      expect(framesDrawn()).toBe(1);
+    } finally {
+      delete container.clientWidth;
+      delete container.clientHeight;
+      renderer.onWindowResize();
+      framesDrawn();
+    }
   });
 
   it('draws once after objects are added or changed', () => {

@@ -82,35 +82,40 @@ const Renderer = function (containerIn) {
   /**
    * Call this to resize the renderer, this is normally call automatically.
    */
-  this.onWindowResize = () => {
-    needsRender = true;
-    currentScene.onWindowResize();
+  this.onWindowResize = (force = false) => {
     //Give it a miniumum size of 1 x 1
     const width = this.getDrawingWidth() || 1;
     const height = this.getDrawingHeight() || 1;
+    const sizeChanged = currentSize[0] !== width || currentSize[1] !== height;
+    //Nothing to do when the size is unchanged unless forced, e.g. a new current scene
+    if (!sizeChanged && force !== true) return;
+    needsRender = true;
+    currentScene.onWindowResize();
     if (renderer != undefined) {
-      let localRect = undefined;
-      if (container) {
-        localRect = container.getBoundingClientRect();
-        renderer.setSize(width, height);
-      } else if (canvas) {
-        if (typeof canvas.getBoundingClientRect !== 'undefined') {
-          localRect = canvas.getBoundingClientRect();
-          canvas.width = width;
-          canvas.height = height;
-          renderer.setSize(width, height, false);
-        } else {
-          renderer.setSize(width, height, false);
+      if (sizeChanged) {
+        let localRect = undefined;
+        if (container) {
+          localRect = container.getBoundingClientRect();
+          renderer.setSize(width, height);
+        } else if (canvas) {
+          if (typeof canvas.getBoundingClientRect !== 'undefined') {
+            localRect = canvas.getBoundingClientRect();
+            canvas.width = width;
+            canvas.height = height;
+            renderer.setSize(width, height, false);
+          } else {
+            renderer.setSize(width, height, false);
+          }
         }
+        if (localRect) {
+          currentOffset[0] = localRect.left;
+          currentOffset[1] = localRect.top;
+        }
+        const target = new THREE.Vector2();
+        renderer.getSize(target);
+        currentSize[0] = target.x;
+        currentSize[1] = target.y;
       }
-      if (localRect) {
-        currentOffset[0] = localRect.left;
-        currentOffset[1] = localRect.top;
-      }
-      const target = new THREE.Vector2();
-      renderer.getSize(target);
-      currentSize[0] = target.x;
-      currentSize[1] = target.y;
       //Text sprites are drawn at the resolution they occupy on screen
       const fov = currentScene?.camera?.fov;
       if (fov) {
@@ -247,8 +252,8 @@ const Renderer = function (containerIn) {
       }
       currentScene.setInteractiveControlEnable(true);
       currentScene.setAdditionalScenesGroup(scenesGroup);
-      needsRender = true;
-      this.onWindowResize();
+      //Forced as the new scene needs its camera updated even if the size is unchanged
+      this.onWindowResize(true);
     }
   };
 
@@ -632,11 +637,11 @@ const Renderer = function (containerIn) {
     if (!sensor) {
       if (container) {
         if (container.clientWidth > 0 && container.clientHeight > 0) {
-          sensor = new ResizeSensor(container, this.onWindowResize);
+          sensor = new ResizeSensor(container, () => this.onWindowResize());
         }
       } else if (canvas) {
         if (canvas.width > 0 && canvas.height > 0)
-          sensor = new ResizeSensor(canvas, this.onWindowResize);
+          sensor = new ResizeSensor(canvas, () => this.onWindowResize());
       }
     }
     clock.update();
