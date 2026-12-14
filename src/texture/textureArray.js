@@ -16,7 +16,6 @@ const TextureArray = function () {
 
   this.setDataTexture = (dataTexture) => {
     this.impl = dataTexture;
-    console.log('setDataTexture', dataTexture);
     this.imageData = dataTexture.image.data;
   };
 
