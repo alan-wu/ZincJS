@@ -110,75 +110,144 @@ const exampleSettings = {
 }
 */
 
-function readNIFTI(data) {
-  // parse nifti
-  let fullData = nifti.isCompressed(data) ? nifti.decompress(data) : data;
-  if (nifti.isNIFTI(fullData)) {
-    let niftiHeader = nifti.readHeader(fullData);
-    let niftiImage = nifti.readImage(niftiHeader, fullData);
-    return { niftiHeader, niftiImage };
-  }
-  fullData = undefined;
-  return { niftiHeader: undefined, niftiImage: undefined };
+const GZIP_MAGIC = [0x1f, 0x8b];
+
+async function fetchWholeBuffer(url) {
+  const response = await fetch(url);
+  const data = await response.arrayBuffer();
+  return nifti.isCompressed(data) ? nifti.decompress(data) : data;
 }
 
-function convertNiftiToUint8Array(niftiHeader, niftiImage) {
-  // 1. Parse the raw array using the correct native typed array view
-  let rawData;
-  switch (niftiHeader.datatypeCode) {
+// Fetch the file and inflate it with the native DecompressionStream while
+// it is still downloading. This keeps the inflation off the main thread.
+async function fetchStreamedBuffer(url) {
+  const response = await fetch(url);
+  const reader = response.body.getReader();
+  // Read enough to sniff the gzip magic number, the file extension cannot be
+  // trusted as the server may have already decoded the content.
+  const head = [];
+  let headLength = 0;
+  let finished = false;
+  while (headLength < GZIP_MAGIC.length && !finished) {
+    const { done, value } = await reader.read();
+    if (done) {
+      finished = true;
+    } else if (value.length) {
+      head.push(value);
+      headLength += value.length;
+    }
+  }
+  const magic = [];
+  head.forEach((chunk) => chunk.forEach((byte) => magic.length < 2 && magic.push(byte)));
+  const isGzip = magic[0] === GZIP_MAGIC[0] && magic[1] === GZIP_MAGIC[1];
+  const source = new ReadableStream({
+    start(controller) {
+      head.forEach((chunk) => controller.enqueue(chunk));
+      if (finished) controller.close();
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+      } else {
+        controller.enqueue(value);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+  const body = isGzip ? source.pipeThrough(new DecompressionStream('gzip')) : source;
+  return new Response(body).arrayBuffer();
+}
+
+async function fetchNIFTIBuffer(url) {
+  if (typeof DecompressionStream !== 'undefined' && typeof ReadableStream !== 'undefined') {
+    try {
+      return await fetchStreamedBuffer(url);
+    } catch (error) {
+      // Fall through to the synchronous reader which is more tolerant.
+    }
+  }
+  return fetchWholeBuffer(url);
+}
+
+async function readNIFTI(url) {
+  const buffer = await fetchNIFTIBuffer(url);
+  if (nifti.isNIFTI(buffer)) {
+    return { niftiHeader: nifti.readHeader(buffer), buffer };
+  }
+  return { niftiHeader: undefined, buffer: undefined };
+}
+
+function getTypedArrayConstructor(datatypeCode) {
+  switch (datatypeCode) {
     case nifti.NIFTI1.TYPE_UINT8:
-      rawData = new Uint8Array(niftiImage);
-      break;
+      return Uint8Array;
     case nifti.NIFTI1.TYPE_INT8:
-      rawData = new Int8Array(niftiImage);
-      break;
+      return Int8Array;
     case nifti.NIFTI1.TYPE_UINT16:
-      rawData = new Uint16Array(niftiImage);
-      break;
+      return Uint16Array;
     case nifti.NIFTI1.TYPE_INT16:
-      rawData = new Int16Array(niftiImage);
-      break;
+      return Int16Array;
     case nifti.NIFTI1.TYPE_UINT32:
-      rawData = new Uint32Array(niftiImage);
-      break;
+      return Uint32Array;
     case nifti.NIFTI1.TYPE_INT32:
-      rawData = new Int32Array(niftiImage);
-      break;
+      return Int32Array;
     case nifti.NIFTI1.TYPE_FLOAT32:
-      rawData = new Float32Array(niftiImage);
-      break;
+      return Float32Array;
     case nifti.NIFTI1.TYPE_FLOAT64:
-      rawData = new Float64Array(niftiImage);
-      break;
+      return Float64Array;
     default:
       throw new Error('Unsupported NIfTI data type');
   }
+}
+
+// View the voxels in place when possible, copying a whole volume is costly.
+function getRawData(niftiHeader, buffer) {
+  const TypedArray = getTypedArrayConstructor(niftiHeader.datatypeCode);
+  const offset = niftiHeader.vox_offset;
+  const bytesPerElement = TypedArray.BYTES_PER_ELEMENT;
+  if (Number.isInteger(offset) && offset % bytesPerElement === 0 && offset <= buffer.byteLength) {
+    const available = Math.floor((buffer.byteLength - offset) / bytesPerElement);
+    const expected = niftiHeader.dims[1] * niftiHeader.dims[2] * niftiHeader.dims[3];
+    return new TypedArray(buffer, offset, Math.min(available, expected));
+  }
+  return new TypedArray(nifti.readImage(niftiHeader, buffer));
+}
+
+function convertNiftiToUint8Array(niftiHeader, buffer) {
+  const rawData = getRawData(niftiHeader, buffer);
 
   let min = Infinity;
   let max = -Infinity;
 
   const len = rawData.length;
   for (let i = 0; i < len; i++) {
-    let val = rawData[i];
+    const val = rawData[i];
     if (val < min) min = val;
     if (val > max) max = val;
+  }
+
+  // Already spanning the full range, the normalisation will not change it.
+  if (rawData instanceof Uint8Array && min === 0 && max === 255) {
+    return rawData;
   }
 
   const uint8Data = new Uint8Array(len);
   const range = max - min;
 
+  // The values are within 0 to 255 by construction and storing into an Uint8Array
+  // truncates, adding 0.5 rounds it to the nearest. NaN is stored as 0.
   for (let i = 0; i < len; i++) {
-    let physicalVal = rawData[i];
-    let normalised = (physicalVal - min) / range;
-    normalised = Math.max(0.0, Math.min(1.0, normalised));
-    uint8Data[i] = Math.round(normalised * 255.0);
+    uint8Data[i] = ((rawData[i] - min) / range) * 255.0 + 0.5;
   }
 
   return uint8Data;
 }
 
-function createSources(niftiHeader, niftiImage, maskHeader, maskImage) {
-  if (niftiHeader?.dims && niftiHeader.dims[0] === 3) {
+function createSources(niftiHeader, buffer, maskHeader, maskBuffer) {
+  if (buffer && niftiHeader?.dims && niftiHeader.dims[0] === 3) {
     const width = niftiHeader.dims[1];
     const height = niftiHeader.dims[2];
     const depth = niftiHeader.dims[3];
@@ -191,15 +260,14 @@ function createSources(niftiHeader, niftiImage, maskHeader, maskImage) {
     ) {
       isRGB = true;
     }
-    const typedData = convertNiftiToUint8Array(niftiHeader, niftiImage);
+    const typedData = convertNiftiToUint8Array(niftiHeader, buffer);
     let maskData = undefined;
-    if (maskHeader && maskImage) {
+    if (maskHeader && maskBuffer) {
       const maskWidth = maskHeader.dims[1];
       const maskHeight = maskHeader.dims[2];
       const maskDepth = maskHeader.dims[3];
       if (maskWidth === width && maskHeight === height && maskDepth === depth) {
-        const maskedTypedData = convertNiftiToUint8Array(maskHeader, maskImage);
-        maskData = maskedTypedData;
+        maskData = convertNiftiToUint8Array(maskHeader, maskBuffer);
       }
     }
 
@@ -324,22 +392,17 @@ function createTexturePrimitives(niftiHeader, sources, useHeaderInfo, textureSet
 }
 
 async function getImagesFromURL(url, maskURL) {
-  //  try {
-  let maskHeader = undefined,
-    maskImage = undefined;
-  if (maskURL) {
-    const mask = await fetch(maskURL);
-    const maskBuffer = await mask.arrayBuffer();
-    const maskedNIFTI = readNIFTI(maskBuffer);
-    maskHeader = maskedNIFTI.niftiHeader;
-    maskImage = maskedNIFTI.niftiImage;
-  }
-  const response = await fetch(url);
-  const buffer = await response.arrayBuffer();
-  const { niftiHeader, niftiImage } = readNIFTI(buffer);
-  const sources = createSources(niftiHeader, niftiImage, maskHeader, maskImage);
+  const [image, mask] = await Promise.all([
+    readNIFTI(url),
+    maskURL ? readNIFTI(maskURL) : undefined,
+  ]);
+  const niftiHeader = image.niftiHeader;
+  const sources = createSources(niftiHeader, image.buffer, mask?.niftiHeader, mask?.buffer);
   return { sources, niftiHeader };
 }
+
+// Number of time frames to download and process at the same time.
+const FRAMES_BATCH_SIZE = 4;
 
 async function createPrimitivesFromNIFTI(url, useHeaderInfo, maskURL, textureSettings, optionsIn) {
   let timeEnabled = false;
@@ -352,7 +415,7 @@ async function createPrimitivesFromNIFTI(url, useHeaderInfo, maskURL, textureSet
     }
   }
   if (typeof firstURL === 'string') {
-    const { sources, niftiHeader } = await getImagesFromURL(firstURL, maskURL, optionsIn);
+    const { sources, niftiHeader } = await getImagesFromURL(firstURL, maskURL);
     textureP = createTexturePrimitives(
       niftiHeader,
       sources,
@@ -362,9 +425,11 @@ async function createPrimitivesFromNIFTI(url, useHeaderInfo, maskURL, textureSet
     );
   }
   if (timeEnabled && textureP) {
-    for (let i = 1; i < url.length; i++) {
-      const tArray = await createTextureFromNIFTI(url[i], maskURL, optionsIn);
-      textureP.addTextureArray(tArray);
+    for (let i = 1; i < url.length; i += FRAMES_BATCH_SIZE) {
+      const tArrays = await Promise.all(
+        url.slice(i, i + FRAMES_BATCH_SIZE).map((frameURL) => createTextureFromNIFTI(frameURL)),
+      );
+      tArrays.forEach((tArray) => textureP.addTextureArray(tArray));
     }
     textureP.timeEnabled = true;
   }
@@ -372,8 +437,9 @@ async function createPrimitivesFromNIFTI(url, useHeaderInfo, maskURL, textureSet
   return textureP;
 }
 
-async function createTextureFromNIFTI(url, maskURL, optionsIn) {
-  const { sources } = await getImagesFromURL(url, maskURL, optionsIn);
+// The mask is only used by the primitives, it is not loaded for a texture.
+async function createTextureFromNIFTI(url) {
+  const { sources } = await getImagesFromURL(url);
   return createTextureArray(sources);
 }
 
