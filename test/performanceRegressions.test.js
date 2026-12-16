@@ -1,5 +1,5 @@
 import * as THREE from 'three/webgpu';
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { JSONLoader } from '../src/loaders/JSONLoader';
 import { PrimitivesLoader } from '../src/loaders/primitivesLoader';
 import { Geometry } from '../src/primitives/geometry';
@@ -14,7 +14,10 @@ import {
   getTextPixelsPerUnit,
   registerTextSprite,
   releaseTextSprite,
+  getTextMinPixelHeight,
+  setTextMinPixelHeight,
   setTextPixelsPerUnit,
+  setTextSpriteHeight,
 } from '../src/textSprite';
 import { Pointset } from '../src/primitives/pointset';
 import { Lines2 } from '../src/primitives/lines2';
@@ -401,7 +404,7 @@ describe('Pointset buffers', () => {
 
 describe('Text sprite resolution', () => {
   //A stand-in for SpriteText, which needs a real canvas
-  const createFakeSprite = (textHeight) => {
+  const createFakeSprite = (textHeight, clampMinSize = false) => {
     const sprite = {
       _textHeight: textHeight,
       _fontFace: 'Asap',
@@ -420,9 +423,14 @@ describe('Text sprite resolution', () => {
         return this._fontWeight;
       },
       material: { map: {} },
+      userData: { nominalHeight: textHeight, clampMinSize },
+      scale: { x: textHeight * 4, y: textHeight },
     };
+    //Drawing the canvas sets the scale from the height
     sprite._genCanvas = vi.fn(() => {
       sprite.material.map = {};
+      sprite.scale.x = sprite._textHeight * 4;
+      sprite.scale.y = sprite._textHeight;
     });
     return sprite;
   };
@@ -455,6 +463,97 @@ describe('Text sprite resolution', () => {
     setTextPixelsPerUnit(3000);
     expect(sprite._genCanvas).toHaveBeenCalledTimes(1);
     setTextPixelsPerUnit(original);
+  });
+
+  describe('minimum size on screen', () => {
+    const createClampedSprite = (textHeight) => createFakeSprite(textHeight, true);
+    let originalPixelsPerUnit;
+    let originalMinPixelHeight;
+    const tracked = [];
+    const track = (sprite) => {
+      registerTextSprite(sprite);
+      tracked.push(sprite);
+      return sprite;
+    };
+
+    beforeEach(() => {
+      originalPixelsPerUnit = getTextPixelsPerUnit();
+      originalMinPixelHeight = getTextMinPixelHeight();
+      setTextMinPixelHeight(10);
+      setTextPixelsPerUnit(2000);
+    });
+
+    afterEach(() => {
+      tracked.splice(0).forEach((sprite) => releaseTextSprite(sprite));
+      setTextMinPixelHeight(originalMinPixelHeight);
+      setTextPixelsPerUnit(originalPixelsPerUnit);
+    });
+
+    it('keeps the requested height while it is large enough', () => {
+      //0.012 units -> 24 pixels on screen
+      const sprite = track(createClampedSprite(0.012));
+      setTextSpriteHeight(sprite, 0.012);
+      expect(sprite._textHeight).toBe(0.012);
+      expect(sprite._fontSize).toBe(36);
+    });
+
+    it('does not let the text get smaller than the minimum', () => {
+      const sprite = track(createClampedSprite(0.012));
+      setTextSpriteHeight(sprite, 0.012);
+      //0.012 units -> 6 pixels on screen, less than the minimum of 10
+      setTextPixelsPerUnit(500);
+      expect(sprite._textHeight * 500).toBeCloseTo(10);
+      expect(sprite.scale.y * 500).toBeCloseTo(10);
+      expect(sprite.scale.x * 500).toBeCloseTo(40);
+      expect(sprite._fontSize).toBe(16);
+      //The minimum is in CSS pixels
+      setTextPixelsPerUnit(1000, 2);
+      expect(sprite._textHeight * 1000).toBeCloseTo(20);
+      expect(sprite._fontSize).toBe(30);
+    });
+
+    it('only rescales the sprite while the minimum applies', () => {
+      const sprite = track(createClampedSprite(0.012));
+      setTextPixelsPerUnit(500);
+      setTextSpriteHeight(sprite, 0.012);
+      const drawn = sprite._genCanvas.mock.calls.length;
+      [450, 300, 200, 100].forEach((pixelsPerUnit) => {
+        setTextPixelsPerUnit(pixelsPerUnit);
+        expect(sprite.scale.y * pixelsPerUnit).toBeCloseTo(10);
+        expect(sprite.scale.x * pixelsPerUnit).toBeCloseTo(40);
+      });
+      expect(sprite._genCanvas).toHaveBeenCalledTimes(drawn);
+      //Back to the requested height in a large viewport
+      setTextPixelsPerUnit(2000);
+      expect(sprite._textHeight).toBe(0.012);
+      expect(sprite.scale.y).toBeCloseTo(0.012);
+    });
+
+    it('is applied to the height set later', () => {
+      const sprite = track(createClampedSprite(0.012));
+      setTextPixelsPerUnit(500);
+      setTextSpriteHeight(sprite, 0.006);
+      expect(sprite._textHeight * 500).toBeCloseTo(10);
+      setTextSpriteHeight(sprite, 0.04);
+      expect(sprite._textHeight).toBe(0.04);
+    });
+
+    it('ignores sprites which have not opted in', () => {
+      const sprite = track(createFakeSprite(0.012));
+      setTextSpriteHeight(sprite, 0.012);
+      setTextPixelsPerUnit(500);
+      expect(sprite._textHeight).toBe(0.012);
+    });
+
+    it('can be changed or disabled', () => {
+      const sprite = track(createClampedSprite(0.012));
+      setTextPixelsPerUnit(500);
+      setTextSpriteHeight(sprite, 0.012);
+      setTextMinPixelHeight(20);
+      expect(sprite._textHeight * 500).toBeCloseTo(20);
+      setTextMinPixelHeight(0);
+      expect(sprite._textHeight).toBe(0.012);
+    });
   });
 });
 

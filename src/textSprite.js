@@ -12,8 +12,10 @@ const SpriteText = SpriteTextModule.default || SpriteTextModule;
 
 //Canvas pixels per screen pixel, a little oversampling smooths the edges
 const OVERSAMPLE = 1.5;
-const MIN_FONT_SIZE = 16;
-const MAX_FONT_SIZE = 256;
+//Limits of the font size the canvas is drawn with, this is the resolution of
+//the text and not its size on screen
+const MIN_CANVAS_FONT_SIZE = 16;
+const MAX_CANVAS_FONT_SIZE = 256;
 //Only redraw when the screen scale has changed by more than this ratio
 const RESCALE_THRESHOLD = 0.1;
 
@@ -24,14 +26,31 @@ const RESCALE_THRESHOLD = 0.1;
  * pixels viewport with the 40 degrees field of view used by the scenes.
  */
 let pixelsPerUnit = 1000 / (2 * Math.tan((20 * Math.PI) / 180));
+//pixelsPerUnit only follows the significant changes to avoid redrawing the
+//canvases, the minimum size on screen requires the exact value.
+let cssPixelsPerUnit = pixelsPerUnit;
+//Minimum height on screen, in CSS pixels, of the text sprites which have
+//opted in with clampMinSize
+let minPixelHeight = 10;
 
 //Weak references to every live text sprite, so they can be redrawn
 const sprites = new Set();
 let fontListenerAdded = false;
 
-const fontSizeForHeight = (textHeight) => {
-  const size = Math.round(textHeight * pixelsPerUnit * OVERSAMPLE);
-  return Math.min(Math.max(size, MIN_FONT_SIZE), MAX_FONT_SIZE);
+const fontSizeForHeight = (height) => {
+  const size = Math.round(height * pixelsPerUnit * OVERSAMPLE);
+  return Math.min(Math.max(size, MIN_CANVAS_FONT_SIZE), MAX_CANVAS_FONT_SIZE);
+};
+
+/*
+ * Text sprites are a fixed fraction of the viewport height, they become
+ * unreadable in a small viewport. The nominal height is the one requested by
+ * the caller, sprites which have opted in are drawn larger than it when it
+ * is less than the minimum height on screen.
+ */
+const drawnHeightFor = (sprite) => {
+  const { nominalHeight, clampMinSize } = sprite.userData;
+  return clampMinSize ? Math.max(nominalHeight, minPixelHeight / cssPixelsPerUnit) : nominalHeight;
 };
 
 /*
@@ -66,13 +85,29 @@ const setFont = (sprite, fontFace, fontSize, fontWeight) => {
 };
 
 /*
- * Redraw the sprite at the resolution required for its current height.
+ * Redraw the sprite at the resolution required for its drawn height.
  */
-const refreshTextSprite = (sprite, force = false) => {
-  const fontSize = fontSizeForHeight(sprite.textHeight);
+const refreshTextSprite = (sprite, drawnHeight, force = false) => {
+  const fontSize = fontSizeForHeight(drawnHeight);
   if (force || fontSize !== sprite.fontSize) {
+    //Not the textHeight setter of SpriteText, it would redraw the canvas twice
+    sprite._textHeight = drawnHeight;
     setFont(sprite, sprite.fontFace, fontSize, sprite.fontWeight);
     applyTextureSettings(sprite);
+  }
+};
+
+/*
+ * Bring the sprite to its drawn height without redrawing the canvas. A
+ * sprite at its minimum size has the same size on screen and the same
+ * canvas in any viewport, only its scale changes.
+ */
+const rescaleTextSprite = (sprite, drawnHeight) => {
+  const ratio = drawnHeight / sprite.textHeight;
+  if (ratio !== 1) {
+    sprite._textHeight = drawnHeight;
+    sprite.scale.x *= ratio;
+    sprite.scale.y *= ratio;
   }
 };
 
@@ -88,7 +123,7 @@ const forEachSprite = (callback) => {
 };
 
 const redrawAll = () => {
-  forEachSprite((sprite) => refreshTextSprite(sprite, true));
+  forEachSprite((sprite) => refreshTextSprite(sprite, drawnHeightFor(sprite), true));
   requestRenderAll();
 };
 
@@ -111,7 +146,8 @@ const waitForFont = (sprite) => {
       document.fonts
         .load(font)
         .then(() => {
-          refreshTextSprite(sprite, true);
+          const drawnHeight = drawnHeightFor(sprite);
+          refreshTextSprite(sprite, drawnHeight, true);
           requestRenderAll();
         })
         .catch(() => {});
@@ -142,17 +178,26 @@ const releaseTextSprite = (sprite) => {
  * is chosen from the size of the text on screen.
  *
  * @param {String} text - Text to display.
- * @param {Number} textHeight - Height of a line of text in view units.
+ * @param {Number} nominalHeight - Height of a line of text in view units, it
+ * is drawn larger than this if the minimum size on screen applies.
  * @param {String} colour - CSS colour of the text.
  * @param {String} fontFace - Font family.
  * @param {Number|String} fontWeight - Font weight.
+ * @param {Object} options - Optional settings.
+ * @param {Boolean} options.clampMinSize - Do not let the text get smaller
+ * than the minimum height on screen, see {@link setTextMinPixelHeight}.
  * @return {SpriteText}
  */
-const createTextSprite = (text, textHeight, colour, fontFace, fontWeight) => {
+const createTextSprite = (text, nominalHeight, colour, fontFace, fontWeight, options = {}) => {
   const sprite = colour
-    ? new SpriteText(text, textHeight, colour)
-    : new SpriteText(text, textHeight);
-  setFont(sprite, fontFace, fontSizeForHeight(textHeight), fontWeight);
+    ? new SpriteText(text, nominalHeight, colour)
+    : new SpriteText(text, nominalHeight);
+  sprite.userData.nominalHeight = nominalHeight;
+  sprite.userData.clampMinSize = options.clampMinSize === true;
+  sprite._fontFace = fontFace;
+  sprite._fontWeight = fontWeight;
+  const drawnHeight = drawnHeightFor(sprite);
+  refreshTextSprite(sprite, drawnHeight, true);
   //Replace the SpriteMaterial created by SpriteText with a node material
   //using the same canvas texture.
   const originalMaterial = sprite.material;
@@ -170,16 +215,13 @@ const createTextSprite = (text, textHeight, colour, fontFace, fontWeight) => {
 
 /**
  * Set the height of a text sprite and redraw it once at the matching
- * resolution.
+ * resolution. The sprite is drawn larger than this height if it has a
+ * minimum size on screen.
  */
-const setTextSpriteHeight = (sprite, textHeight) => {
-  if ('_textHeight' in sprite) {
-    sprite._textHeight = textHeight;
-    refreshTextSprite(sprite, true);
-  } else {
-    sprite.textHeight = textHeight;
-    refreshTextSprite(sprite);
-  }
+const setTextSpriteHeight = (sprite, nominalHeight) => {
+  sprite.userData.nominalHeight = nominalHeight;
+  const drawnHeight = drawnHeightFor(sprite);
+  refreshTextSprite(sprite, drawnHeight, true);
 };
 
 /**
@@ -188,28 +230,61 @@ const setTextSpriteHeight = (sprite, textHeight) => {
  * significantly.
  *
  * @param {Number} value - viewportHeight * pixelRatio / (2 * tan(fov / 2))
+ * @param {Number} pixelRatio - Screen pixels per CSS pixel, the minimum
+ * height of the text is in CSS pixels.
  */
-const setTextPixelsPerUnit = (value) => {
+const setTextPixelsPerUnit = (value, pixelRatio = 1) => {
   if (!(value > 0) || !isFinite(value)) {
     return;
   }
-  if (Math.abs(value / pixelsPerUnit - 1) > RESCALE_THRESHOLD) {
+  cssPixelsPerUnit = value / (pixelRatio > 0 ? pixelRatio : 1);
+  const redraw = Math.abs(value / pixelsPerUnit - 1) > RESCALE_THRESHOLD;
+  if (redraw) {
     pixelsPerUnit = value;
-    forEachSprite((sprite) => refreshTextSprite(sprite));
+  }
+  forEachSprite((sprite) => {
+    const drawnHeight = drawnHeightFor(sprite);
+    if (redraw) {
+      refreshTextSprite(sprite, drawnHeight);
+    }
+    rescaleTextSprite(sprite, drawnHeight);
+  });
+  requestRenderAll();
+};
+
+const getTextPixelsPerUnit = () => pixelsPerUnit;
+
+/**
+ * Set the minimum height on screen of the text sprites created with
+ * clampMinSize, e.g. labels. They are a fraction of the viewport height
+ * and are not drawn smaller than this in a small viewport.
+ *
+ * @param {Number} value - Minimum height in CSS pixels, 0 to disable.
+ */
+const setTextMinPixelHeight = (value) => {
+  if (value >= 0 && isFinite(value)) {
+    minPixelHeight = value;
+    forEachSprite((sprite) => {
+      const drawnHeight = drawnHeightFor(sprite);
+      refreshTextSprite(sprite, drawnHeight);
+      rescaleTextSprite(sprite, drawnHeight);
+    });
     requestRenderAll();
   }
 };
 
-const getTextPixelsPerUnit = () => pixelsPerUnit;
+const getTextMinPixelHeight = () => minPixelHeight;
 
 export {
   applyTextureSettings as applyTextSpriteTextureSettings,
   createTextSprite,
   fontSizeForHeight,
+  getTextMinPixelHeight,
   getTextPixelsPerUnit,
   refreshTextSprite,
   registerTextSprite,
   releaseTextSprite,
+  setTextMinPixelHeight,
   setTextPixelsPerUnit,
   setTextSpriteHeight,
 };

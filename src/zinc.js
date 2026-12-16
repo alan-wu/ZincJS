@@ -7,6 +7,7 @@ import { Glyph } from './primitives/glyph';
 import { Glyphset } from './primitives/glyphset';
 import { Pointset } from './primitives/pointset';
 import { Label } from './primitives/label';
+import { getTextMinPixelHeight, setTextMinPixelHeight } from './textSprite';
 import { Lines } from './primitives/lines';
 import { TextureArray } from './texture/textureArray';
 import { TextureSlides } from './primitives/textureSlides';
@@ -60,6 +61,8 @@ const Zinc = function () {
   this.loadExternalFiles = loadExternalFiles;
   this.createPrimitivesFromNIFTI = createPrimitivesFromNIFTI;
   this.createTextureFromNIFTI = createTextureFromNIFTI;
+  this.setLabelMinPixelHeight = setTextMinPixelHeight;
+  this.getLabelMinPixelHeight = getTextMinPixelHeight;
   this.THREE = THREE;
 };
 

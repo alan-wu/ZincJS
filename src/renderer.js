@@ -121,6 +121,7 @@ const Renderer = function (containerIn) {
       if (fov) {
         setTextPixelsPerUnit(
           (currentSize[1] * renderer.getPixelRatio()) / (2 * Math.tan((fov * Math.PI) / 360)),
+          renderer.getPixelRatio(),
         );
       }
     }

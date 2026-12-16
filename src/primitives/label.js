@@ -31,6 +31,8 @@ const Label = function (textIn, colourIn) {
     colourIn ? colourIn.getStyle() : undefined,
     'Asap',
     fontWeight,
+    //Keep the label readable in a small viewport
+    { clampMinSize: true },
   );
   sprite.center.x = -0.05;
   sprite.center.y = 0;
